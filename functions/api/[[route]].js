@@ -191,7 +191,7 @@ export async function onRequest(context) {
             rootFolderId: 'root',
             currentFolderId: 'root',
             config: {
-              title: s.showcase_title || '情報技術部 作品展示ギャラリー',
+              title: s.showcase_title || '軽音楽部 作品展示ギャラリー',
               description: s.showcase_description || '',
               allowDownload: s.showcase_allow_download === '1' || s.showcase_allow_download === 'true',
             },
@@ -280,7 +280,7 @@ export async function onRequest(context) {
         rootFolderId,
         currentFolderId: actualFolderId,
         config: {
-          title: s.showcase_title || '情報技術部 作品展示ギャラリー',
+          title: s.showcase_title || '軽音楽部 作品展示ギャラリー',
           description: s.showcase_description || '',
           allowDownload: s.showcase_allow_download === '1' || s.showcase_allow_download === 'true',
         },

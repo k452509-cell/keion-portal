@@ -78,7 +78,7 @@ async function initShowcase() {
     }
 
     ShowcaseState.config = data.config;
-    document.getElementById('showcase-header-title').textContent = data.config.title || '情報技術部 作品展示ギャラリー';
+    document.getElementById('showcase-header-title').textContent = data.config.title || '軽音楽部 作品展示ギャラリー';
     document.getElementById('showcase-header-desc').textContent =
       data.config.description || 'フォルダや作品カードをクリックして、部員の制作作品をご覧ください。';
 
