@@ -1,0 +1,888 @@
+// A1表記（例: "A2:A100" や "Sheet1!B2:B50"）を解析するヘルパー
+function parseA1Range(rangeStr, defaultCol = 0, defaultStart = 1, defaultEnd = 99) {
+  if (!rangeStr) return { col: defaultCol, startRow: defaultStart, endRow: defaultEnd };
+  const clean = rangeStr.includes('!') ? rangeStr.split('!')[1] : rangeStr;
+  const match = clean.trim().toUpperCase().match(/^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/);
+  if (!match) return { col: defaultCol, startRow: defaultStart, endRow: defaultEnd };
+
+  const colToIdx = (letters) => {
+    let idx = 0;
+    for (let i = 0; i < letters.length; i++) {
+      idx = idx * 26 + (letters.charCodeAt(i) - 64);
+    }
+    return idx - 1;
+  };
+
+  const col = colToIdx(match[1]);
+  const startRow = Math.max(0, parseInt(match[2], 10) - 1);
+  const endRow = match[4] ? Math.max(startRow, parseInt(match[4], 10) - 1) : startRow;
+  return { col, startRow, endRow };
+}
+
+function parseCSVLine(line) {
+  const result = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      result.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  result.push(cur.trim());
+  return result;
+}
+
+// 必要なテーブル・カラムを自動補完
+async function ensureSchema(db) {
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS page_views (
+      view_date TEXT NOT NULL,
+      hour INTEGER NOT NULL,
+      count INTEGER DEFAULT 0,
+      PRIMARY KEY (view_date, hour)
+    )`
+  ).run();
+
+  await db.prepare(
+    "CREATE TABLE IF NOT EXISTS work_attributes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color TEXT DEFAULT '#0ea5e9')"
+  ).run();
+
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS work_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      author TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      url TEXT NOT NULL,
+      attribute_id INTEGER,
+      tags TEXT DEFAULT '',
+      status TEXT DEFAULT '未承認',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`
+  ).run();
+
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS sns_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      sort_order INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`
+  ).run();
+
+  const alterQueries = [
+    'ALTER TABLE announcements ADD COLUMN is_pinned INTEGER DEFAULT 0',
+    'ALTER TABLE announcements ADD COLUMN updated_at TEXT',
+    'ALTER TABLE works ADD COLUMN attribute_id INTEGER',
+    "ALTER TABLE works ADD COLUMN tags TEXT DEFAULT ''",
+    'ALTER TABLE sns_links ADD COLUMN sort_order INTEGER DEFAULT 0',
+    'ALTER TABLE sns_links ADD COLUMN show_on_index INTEGER DEFAULT 1',
+    'ALTER TABLE works ADD COLUMN is_public INTEGER DEFAULT 0',
+  ];
+  for (const q of alterQueries) {
+    try {
+      await db.prepare(q).run();
+    } catch (_) {
+      // 既にカラムが存在する場合は無視
+    }
+  }
+}
+
+export async function onRequest(context) {
+  const { request, env } = context;
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/^\/api/, '').replace(/\/$/, '') || '/';
+  const method = request.method;
+  const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+
+  const json = (data, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  const getMemberPass = () => (env.MEMBER_PASSWORD || env.ADMIN_PASSWORD || '').trim();
+  const getAdminPass = () => (env.ADMIN_PASSWORD || '').trim();
+
+  const isAdminAuthorized = () => {
+    const token = (request.headers.get('Authorization') || '').replace('Bearer ', '').trim();
+    const adminPass = getAdminPass();
+    return adminPass !== '' && token === adminPass;
+  };
+
+  const isMemberAuthorized = async () => {
+    if (isAdminAuthorized()) return true;
+    const memberToken = (request.headers.get('X-Site-Token') || '').trim();
+    const memberPass = getMemberPass();
+    const adminPass = getAdminPass();
+    if (memberToken !== '') {
+      if (memberPass !== '' && memberToken === memberPass) return true;
+      if (adminPass !== '' && memberToken === adminPass) return true;
+    }
+
+    return false;
+  };
+
+  try {
+    await ensureSchema(env.DB);
+
+    // 0-0. 一般公開トップページ用データ（パスワード不要・公開情報のみ）
+    if (path === '/landing-info' && method === 'GET') {
+      const settingsRes = await env.DB.prepare(
+        `SELECT key, value FROM settings
+         WHERE key IN ('hero_bg_mode', 'hero_bg_color', 'hero_bg_image', 'showcase_enabled', 'showcase_title', 'showcase_description')`
+      ).all();
+      const settings = {};
+      settingsRes.results.forEach((row) => (settings[row.key] = row.value));
+
+      const snsRes = await env.DB.prepare(
+        'SELECT id, name, url, sort_order FROM sns_links WHERE COALESCE(show_on_index, 1) = 1 ORDER BY sort_order ASC, id ASC'
+      ).all();
+
+      return json({
+        settings,
+        snsLinks: snsRes.results || [],
+      });
+    }
+
+    // 0-1. 一般公開・作品展示ギャラリー（階層取得 & 共有ドライブ・ショートカット対応）
+    if (path === '/showcase/browse' && method === 'GET') {
+      const settingsRes = await env.DB.prepare(
+        `SELECT key, value FROM settings
+         WHERE key IN ('showcase_enabled', 'showcase_drive_url', 'showcase_title', 'showcase_description', 'showcase_allow_download')`
+      ).all();
+      const s = {};
+      settingsRes.results.forEach((r) => (s[r.key] = r.value));
+
+      if (s.showcase_enabled !== '1' && s.showcase_enabled !== 'true') {
+        return json({ enabled: false, closedMessage: '現在、作品展示ギャラリーは公開期間外です。' }, 403);
+      }
+
+      // ポータル登録作品のうち「一般公開(is_public = 1)」のものを取得
+      const publicWorksRes = await env.DB.prepare(
+        `SELECT w.id, w.title, w.author, w.description, w.url, w.attribute_id, w.tags, w.created_at,
+                a.name AS attribute_name, a.color AS attribute_color
+         FROM works w
+         LEFT JOIN work_attributes a ON w.attribute_id = a.id
+         WHERE COALESCE(w.is_public, 0) = 1
+         ORDER BY w.id DESC`
+      ).all();
+      const publicWorks = publicWorksRes.results || [];
+
+      const apiKey = (env.GOOGLE_DRIVE_API_KEY || '').trim();
+      const rawUrl = (s.showcase_drive_url || '').trim();
+      const rootMatch = rawUrl.match(/\/folders\/([-\w]{15,})/) || rawUrl.match(/[-\w]{25,}/);
+      if (!apiKey || !rootMatch) {
+        if (publicWorks.length > 0) {
+          return json({
+            enabled: true,
+            rootFolderId: 'root',
+            currentFolderId: 'root',
+            config: {
+              title: s.showcase_title || '情報技術部 作品展示ギャラリー',
+              description: s.showcase_description || '',
+              allowDownload: s.showcase_allow_download === '1' || s.showcase_allow_download === 'true',
+            },
+            folders: [],
+            files: [],
+            publicWorks,
+          });
+        }
+        return json({ enabled: false, closedMessage: '展示用Google Driveがまだ設定されていません。' }, 400);
+      }
+
+      const rootFolderId = rootMatch[1] || rootMatch[0];
+      const requestedFolderId = (url.searchParams.get('folderId') || rootFolderId).trim();
+
+      // 対象フォルダのメタデータ取得＆ショートカット解決（共有ドライブ対応）
+      const metaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          requestedFolderId
+        )}?fields=id,name,mimeType,parents,shortcutDetails&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`
+      );
+      if (!metaRes.ok) {
+        const errData = await metaRes.json().catch(() => ({}));
+        const reason = errData?.error?.message || `HTTP ${metaRes.status}`;
+        return json(
+          {
+            enabled: false,
+            error: `指定されたフォルダの取得権限がありません（${reason}）。下位フォルダの共有設定も「リンクを知っている全員」になっているか確認してください。`,
+          },
+          403
+        );
+      }
+      const meta = await metaRes.json();
+
+      let actualFolderId = requestedFolderId;
+      if (meta.mimeType === 'application/vnd.google-apps.shortcut' && meta.shortcutDetails?.targetId) {
+        actualFolderId = meta.shortcutDetails.targetId;
+      }
+
+      const q = `'${actualFolderId}' in parents and trashed = false`;
+      const fields = 'files(id,name,mimeType,size,modifiedTime,description,thumbnailLink,shortcutDetails)';
+      const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(
+        fields
+      )}&orderBy=folder,name&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true&key=${encodeURIComponent(
+        apiKey
+      )}`;
+
+      const driveRes = await fetch(listUrl);
+      if (!driveRes.ok) {
+        const errData = await driveRes.json().catch(() => ({}));
+        const reason = errData?.error?.message || `HTTP ${driveRes.status}`;
+        return json({ enabled: false, error: `Google Drive APIからの取得に失敗しました: ${reason}` }, 502);
+      }
+      const driveData = await driveRes.json();
+      const items = driveData.files || [];
+
+      const folders = [];
+      const files = [];
+
+      for (const item of items) {
+        const isShortcut = item.mimeType === 'application/vnd.google-apps.shortcut';
+        const effectiveMime = isShortcut ? item.shortcutDetails?.targetMimeType || item.mimeType : item.mimeType;
+        const effectiveId = isShortcut ? item.shortcutDetails?.targetId || item.id : item.id;
+
+        if (effectiveMime === 'application/vnd.google-apps.folder') {
+          folders.push({
+            id: effectiveId,
+            name: item.name,
+            description: item.description || '',
+          });
+        } else {
+          files.push({
+            id: effectiveId,
+            name: item.name,
+            mimeType: effectiveMime,
+            size: item.size || null,
+            modifiedTime: item.modifiedTime || null,
+            description: item.description || '',
+            thumbnailUrl: item.thumbnailLink ? item.thumbnailLink.replace(/=s\d+$/, '=s640') : '',
+            streamUrl: `/api/showcase/file?fileId=${encodeURIComponent(effectiveId)}`,
+          });
+        }
+      }
+
+      return json({
+        enabled: true,
+        rootFolderId,
+        currentFolderId: actualFolderId,
+        config: {
+          title: s.showcase_title || '情報技術部 作品展示ギャラリー',
+          description: s.showcase_description || '',
+          allowDownload: s.showcase_allow_download === '1' || s.showcase_allow_download === 'true',
+        },
+        folders,
+        files,
+        publicWorks,
+      });
+    }
+
+    // 0-2. 一般公開・作品ファイルプロキシ（APIキー隠蔽＋共有ドライブ対応＋スライドPDF変換）
+    if (path === '/showcase/file' && method === 'GET') {
+      const settingsRes = await env.DB.prepare(
+        `SELECT key, value FROM settings WHERE key IN ('showcase_enabled', 'showcase_drive_url', 'showcase_allow_download')`
+      ).all();
+      const s = {};
+      settingsRes.results.forEach((r) => (s[r.key] = r.value));
+
+      if (s.showcase_enabled !== '1' && s.showcase_enabled !== 'true') {
+        return new Response('Forbidden', { status: 403 });
+      }
+
+      const apiKey = (env.GOOGLE_DRIVE_API_KEY || '').trim();
+      const rawUrl = (s.showcase_drive_url || '').trim();
+      const rootMatch = rawUrl.match(/\/folders\/([-\w]{15,})/) || rawUrl.match(/[-\w]{25,}/);
+      const fileId = (url.searchParams.get('fileId') || '').trim();
+      if (!apiKey || !rootMatch || !fileId) {
+        return new Response('Bad Request', { status: 400 });
+      }
+
+      const metaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}?fields=id,name,mimeType,parents,shortcutDetails&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`
+      );
+      if (!metaRes.ok) return new Response('Not Found or Forbidden', { status: metaRes.status });
+      const meta = await metaRes.json();
+
+      const actualFileId =
+        meta.mimeType === 'application/vnd.google-apps.shortcut' && meta.shortcutDetails?.targetId
+          ? meta.shortcutDetails.targetId
+          : fileId;
+      const actualMime =
+        meta.mimeType === 'application/vnd.google-apps.shortcut'
+          ? meta.shortcutDetails?.targetMimeType || meta.mimeType
+          : meta.mimeType;
+
+      const exportPdf = url.searchParams.get('exportPdf') === '1';
+      const isGoogleWorkspaceDoc = (actualMime || '').startsWith('application/vnd.google-apps.');
+
+      let fetchTargetUrl = '';
+      if (isGoogleWorkspaceDoc || (exportPdf && actualMime !== 'application/pdf')) {
+        fetchTargetUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          actualFileId
+        )}/export?mimeType=application/pdf&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`;
+      } else {
+        fetchTargetUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          actualFileId
+        )}?alt=media&supportsAllDrives=true&key=${encodeURIComponent(apiKey)}`;
+      }
+
+      const rangeHeader = request.headers.get('Range');
+      const fetchHeaders = {};
+      if (rangeHeader) fetchHeaders['Range'] = rangeHeader;
+
+      const mediaRes = await fetch(fetchTargetUrl, { headers: fetchHeaders });
+      const respHeaders = new Headers();
+      respHeaders.set('Content-Type', mediaRes.headers.get('Content-Type') || 'application/octet-stream');
+      if (mediaRes.headers.get('Content-Length')) respHeaders.set('Content-Length', mediaRes.headers.get('Content-Length'));
+      if (mediaRes.headers.get('Content-Range')) respHeaders.set('Content-Range', mediaRes.headers.get('Content-Range'));
+      if (mediaRes.headers.get('Accept-Ranges')) respHeaders.set('Accept-Ranges', mediaRes.headers.get('Accept-Ranges'));
+
+      if (
+        url.searchParams.get('download') === '1' &&
+        (s.showcase_allow_download === '1' || s.showcase_allow_download === 'true')
+      ) {
+        respHeaders.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`);
+      }
+
+      return new Response(mediaRes.body, {
+        status: mediaRes.status,
+        headers: respHeaders,
+      });
+    }
+
+    // 0. サイトロック状態確認
+    if (path === '/site-status' && method === 'GET') {
+      const authorized = await isMemberAuthorized();
+      return json({
+        authorized,
+        ip: clientIp,
+        token: authorized ? getMemberPass() : '',
+      });
+    }
+
+    // 0-2. サイト全体ロック解除ログイン
+    if (path === '/site-login' && method === 'POST') {
+      const { password, rememberMode } = await request.json();
+      const inputPass = (password || '').trim();
+      const memberPass = getMemberPass();
+      const adminPass = getAdminPass();
+
+      if ((memberPass !== '' && inputPass === memberPass) || (adminPass !== '' && inputPass === adminPass)) {
+        return json({
+          success: true,
+          token: inputPass,
+          ipSaved: rememberMode === 'ip',
+        });
+      }
+      return json({ success: false, message: '部員用パスワードが違います' }, 401);
+    }
+
+    // 1. 幹部ログイン
+    if (path === '/login' && method === 'POST') {
+      const { password } = await request.json();
+      const inputPass = (password || '').trim();
+      const adminPass = getAdminPass();
+
+      if (adminPass !== '' && inputPass === adminPass) {
+        return json({ success: true, token: adminPass });
+      }
+      return json({ success: false, message: '幹部パスワードが違います' }, 401);
+    }
+
+    // ================= ここから下はサイト閲覧権限必須 =================
+    if (!(await isMemberAuthorized())) {
+      return json({ error: 'Site Locked' }, 401);
+    }
+
+    // 2. 公開データ一括取得（本日の時間帯別閲覧数をカウント）
+    if (path === '/public-data' && method === 'GET') {
+      const nowJst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+      const todayStr = nowJst.toISOString().slice(0, 10);
+      const currentHour = nowJst.getUTCHours();
+      await env.DB.prepare(
+        `INSERT INTO page_views (view_date, hour, count) VALUES (?, ?, 1)
+         ON CONFLICT(view_date, hour) DO UPDATE SET count = count + 1`
+      )
+        .bind(todayStr, currentHour)
+        .run();
+      const settingsRes = await env.DB.prepare('SELECT key, value FROM settings').all();
+      const settings = {};
+      settingsRes.results.forEach((row) => (settings[row.key] = row.value));
+
+      const newsRes = await env.DB.prepare(
+        'SELECT id, title, subtitle, content, is_pinned, created_at, updated_at FROM announcements ORDER BY is_pinned DESC, id DESC'
+      ).all();
+
+      const attrsRes = await env.DB.prepare(
+        'SELECT id, name, color FROM work_attributes ORDER BY id ASC'
+      ).all();
+
+      const worksRes = await env.DB.prepare(
+        `SELECT w.id, w.title, w.author, w.description, w.url, w.attribute_id, w.tags,
+                COALESCE(w.is_public, 0) AS is_public, w.created_at,
+                a.name AS attribute_name, a.color AS attribute_color
+         FROM works w
+         LEFT JOIN work_attributes a ON w.attribute_id = a.id
+         ORDER BY w.id DESC`
+      ).all();
+
+      const snsRes = await env.DB.prepare(
+        'SELECT id, name, url, sort_order, COALESCE(show_on_index, 1) AS show_on_index, created_at FROM sns_links ORDER BY sort_order ASC, id ASC'
+      ).all();
+
+      return json({
+        settings,
+        announcements: newsRes.results,
+        attributes: attrsRes.results,
+        works: worksRes.results,
+        snsLinks: snsRes.results,
+      });
+    }
+
+    // 3. Google スプレッドシートから予定を取得
+    if (path === '/schedule' && method === 'GET') {
+      const settingsRes = await env.DB.prepare('SELECT key, value FROM settings').all();
+      const settings = {};
+      settingsRes.results.forEach((row) => (settings[row.key] = row.value));
+
+      const sheetUrl = settings.sheet_url || '';
+      if (!sheetUrl) return json({ schedules: [] });
+
+      const match = sheetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
+      if (!match) return json({ schedules: [], error: 'URL形式が不正です' });
+
+      const spreadsheetId = match[1];
+      const sheetPage = (settings.sheet_page || '').trim();
+
+      let csvUrl = '';
+      if (sheetPage !== '') {
+        if (/^\d+$/.test(sheetPage)) {
+          const sheetIndex = Math.max(0, parseInt(sheetPage, 10) - 1);
+          csvUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&sheet=${sheetIndex}`;
+        } else {
+          csvUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetPage)}`;
+        }
+      } else {
+        const gidMatch = sheetUrl.match(/[?&#]gid=(\d+)/);
+        const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+        csvUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/export?format=csv${gidParam}`;
+      }
+
+      const csvRes = await fetch(csvUrl);
+      if (!csvRes.ok) {
+        return json({ schedules: [], error: 'スプレッドシートが公開設定になっていないか、指定したシートが見つかりません' });
+      }
+
+      const csvText = await csvRes.text();
+      const rows = csvText.split(/\r?\n/).map(parseCSVLine);
+
+      const dateRange = parseA1Range(settings.sheet_date_range || 'A2:A100', 0, 1, 99);
+      const timeRange = parseA1Range(settings.sheet_time_range || 'B2:B100', 1, 1, 99);
+
+      const filterMode = settings.sheet_filter_mode || 'exclude';
+      const keywords = (settings.sheet_filter_keywords || '')
+        .split(/[,、\n]/)
+        .map((k) => k.trim())
+        .filter(Boolean);
+
+      const nowJst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+      const todayStart = new Date(Date.UTC(nowJst.getUTCFullYear(), nowJst.getUTCMonth(), nowJst.getUTCDate()));
+
+      const parseScheduleDate = (str) => {
+        const m = str.match(/(?:(\d{4})[\/\-年])?\s*(\d{1,2})[\/\-月](\d{1,2})/);
+        if (!m) return null;
+        const y = m[1] ? parseInt(m[1], 10) : nowJst.getUTCFullYear();
+        const mo = parseInt(m[2], 10) - 1;
+        const d = parseInt(m[3], 10);
+        let dt = new Date(Date.UTC(y, mo, d));
+        if (!m[1] && dt.getTime() < todayStart.getTime() - 60 * 24 * 60 * 60 * 1000) {
+          dt = new Date(Date.UTC(y + 1, mo, d));
+        }
+        return dt;
+      };
+
+      const schedules = [];
+      const count = dateRange.endRow - dateRange.startRow + 1;
+
+      for (let i = 0; i < count; i++) {
+        const dRowIdx = dateRange.startRow + i;
+        const tRowIdx = timeRange.startRow + i;
+        if (dRowIdx >= rows.length) break;
+
+        const dateVal = (rows[dRowIdx][dateRange.col] || '').trim();
+        const timeVal =
+          tRowIdx < rows.length && rows[tRowIdx][timeRange.col]
+            ? rows[tRowIdx][timeRange.col].trim()
+            : '';
+
+        if (!dateVal) continue;
+
+        const parsedDate = parseScheduleDate(dateVal);
+        if (parsedDate && parsedDate.getTime() < todayStart.getTime()) {
+          continue;
+        }
+
+        if (keywords.length > 0) {
+          const combined = `${dateVal} ${timeVal}`;
+          const hit = keywords.some((kw) => combined.includes(kw));
+          if (filterMode === 'exclude' && hit) continue;
+          if (filterMode === 'include' && !hit) continue;
+        }
+
+        schedules.push({
+          date: dateVal,
+          time: timeVal || '時間未定',
+        });
+
+        if (schedules.length >= 3) break;
+      }
+
+      return json({ schedules });
+    }
+
+    // 4. Google Drive 権限申請
+    if (path === '/drive-request' && method === 'POST') {
+      const { email, note } = await request.json();
+      if (!email || !email.includes('@')) {
+        return json({ success: false, message: '有効なメールアドレスを入力してください' }, 400);
+      }
+      await env.DB.prepare('INSERT INTO drive_requests (email, note) VALUES (?, ?)')
+        .bind(email, note || '')
+        .run();
+      return json({ success: true });
+    }
+
+    // 4-2. 部員からの作品登録申請（属性の新規追加は不可・既存属性IDのみ指定可）
+    if (path === '/work-request' && method === 'POST') {
+      const { title, author, description, url: workUrl, attribute_id, tags } = await request.json();
+      if (!title || !title.trim() || !author || !author.trim() || !workUrl || !workUrl.trim()) {
+        return json({ success: false, message: 'タイトル・制作者・URLは必須です' }, 400);
+      }
+      const attrVal = attribute_id ? parseInt(attribute_id, 10) : null;
+      await env.DB.prepare(
+        'INSERT INTO work_requests (title, author, description, url, attribute_id, tags) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+        .bind(title.trim(), author.trim(), (description || '').trim(), workUrl.trim(), attrVal, (tags || '').trim())
+        .run();
+      return json({ success: true });
+    }
+
+    // ================= ここから下は幹部認証必須 =================
+    if (!isAdminAuthorized()) {
+      return json({ error: 'Unauthorized' }, 401);
+    }
+
+    // 5. サイト設定の更新
+    if (path === '/admin/settings' && method === 'POST') {
+      const body = await request.json();
+      const keys = [
+        'drive_url',
+        'sheet_url',
+        'google_client_id',
+        'sheet_page',
+        'sheet_date_range',
+        'sheet_time_range',
+        'sheet_filter_mode',
+        'sheet_filter_keywords',
+        'hero_bg_mode',
+        'hero_bg_color',
+        'hero_bg_image',
+        'showcase_enabled',
+        'showcase_drive_url',
+        'showcase_title',
+        'showcase_description',
+        'showcase_allow_download',
+      ];
+      for (const k of keys) {
+        if (body[k] !== undefined) {
+          await env.DB.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)')
+            .bind(k, body[k])
+            .run();
+        }
+      }
+      return json({ success: true });
+    }
+
+    // 6. お知らせの追加・編集・ピン留め切替・削除
+    if (path === '/admin/announcements' && method === 'POST') {
+      const { title, subtitle, content, is_pinned } = await request.json();
+      await env.DB.prepare('INSERT INTO announcements (title, subtitle, content, is_pinned) VALUES (?, ?, ?, ?)')
+        .bind(title, subtitle, content, is_pinned ? 1 : 0)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/announcements/') && path.endsWith('/pin') && method === 'PATCH') {
+      const parts = path.split('/');
+      const id = parts[parts.length - 2];
+      const { is_pinned } = await request.json();
+      await env.DB.prepare('UPDATE announcements SET is_pinned = ? WHERE id = ?')
+        .bind(is_pinned ? 1 : 0, id)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/announcements/') && method === 'PUT') {
+      const id = path.split('/').pop();
+      const { title, subtitle, content, is_pinned } = await request.json();
+      const nowJst = new Date().toLocaleString('ja-JP', {
+        timeZone: 'Asia/Tokyo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      await env.DB.prepare(
+        'UPDATE announcements SET title = ?, subtitle = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?'
+      )
+        .bind(title, subtitle, content, is_pinned ? 1 : 0, nowJst, id)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/announcements/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('DELETE FROM announcements WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 7. 作品属性の追加・削除
+    if (path === '/admin/attributes' && method === 'POST') {
+      const { name, color } = await request.json();
+      if (!name || !name.trim()) return json({ success: false, message: '属性名を入力してください' }, 400);
+      await env.DB.prepare('INSERT INTO work_attributes (name, color) VALUES (?, ?)')
+        .bind(name.trim(), color || '#0ea5e9')
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/attributes/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('UPDATE works SET attribute_id = NULL WHERE attribute_id = ?').bind(id).run();
+      await env.DB.prepare('UPDATE work_requests SET attribute_id = NULL WHERE attribute_id = ?').bind(id).run();
+      await env.DB.prepare('DELETE FROM work_attributes WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 8. 作品URLの追加・編集・公開切替・削除
+    if (path === '/admin/works' && method === 'POST') {
+      const { title, author, description, url: workUrl, attribute_id, tags, is_public } = await request.json();
+      const attrVal = attribute_id ? parseInt(attribute_id, 10) : null;
+      const pubVal = Number(is_public) === 1 ? 1 : 0;
+      await env.DB.prepare(
+        'INSERT INTO works (title, author, description, url, attribute_id, tags, is_public) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+        .bind(title, author, description || '', workUrl, attrVal, tags || '', pubVal)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/works/') && path.endsWith('/public') && method === 'PATCH') {
+      const parts = path.split('/');
+      const id = parts[parts.length - 2];
+      const { is_public } = await request.json();
+      const pubVal = Number(is_public) === 1 ? 1 : 0;
+      await env.DB.prepare('UPDATE works SET is_public = ? WHERE id = ?').bind(pubVal, id).run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/works/') && method === 'PUT') {
+      const id = path.split('/').pop();
+      const { title, author, description, url: workUrl, attribute_id, tags, is_public } = await request.json();
+      const attrVal = attribute_id ? parseInt(attribute_id, 10) : null;
+      const pubVal = Number(is_public) === 1 ? 1 : 0;
+      await env.DB.prepare(
+        'UPDATE works SET title = ?, author = ?, description = ?, url = ?, attribute_id = ?, tags = ?, is_public = ? WHERE id = ?'
+      )
+        .bind(title, author, description || '', workUrl, attrVal, tags || '', pubVal, id)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/works/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('DELETE FROM works WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 8-2. 作品登録申請の一覧取得・承認追加・削除
+    if (path === '/admin/work-requests' && method === 'GET') {
+      const res = await env.DB.prepare(
+        `SELECT r.id, r.title, r.author, r.description, r.url, r.attribute_id, r.tags, r.status, r.created_at,
+                a.name AS attribute_name, a.color AS attribute_color
+         FROM work_requests r
+         LEFT JOIN work_attributes a ON r.attribute_id = a.id
+         ORDER BY r.id DESC`
+      ).all();
+      return json({ requests: res.results });
+    }
+    if (path.startsWith('/admin/work-requests/') && path.endsWith('/approve') && method === 'POST') {
+      const parts = path.split('/');
+      const id = parts[parts.length - 2];
+      const reqRow = await env.DB.prepare('SELECT * FROM work_requests WHERE id = ?').bind(id).first();
+      if (!reqRow) return json({ success: false, message: '申請が見つかりません' }, 404);
+
+      await env.DB.prepare(
+        'INSERT INTO works (title, author, description, url, attribute_id, tags) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+        .bind(reqRow.title, reqRow.author, reqRow.description || '', reqRow.url, reqRow.attribute_id, reqRow.tags || '')
+        .run();
+
+      await env.DB.prepare("UPDATE work_requests SET status = '追加済み' WHERE id = ?").bind(id).run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/work-requests/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('DELETE FROM work_requests WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 9. Drive権限申請一覧の取得・ステータス更新・削除
+    if (path === '/admin/drive-requests' && method === 'GET') {
+      const res = await env.DB.prepare('SELECT * FROM drive_requests ORDER BY id DESC').all();
+      return json({ requests: res.results });
+    }
+    if (path.startsWith('/admin/drive-requests/') && method === 'PATCH') {
+      const id = path.split('/').pop();
+      await env.DB.prepare("UPDATE drive_requests SET status = '付与済み' WHERE id = ?").bind(id).run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/drive-requests/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('DELETE FROM drive_requests WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 9-2. 外部リンク・SNSリンクの追加・並び替え・編集・削除
+    if (path === '/admin/sns-links' && method === 'POST') {
+      const { name, url: snsUrl, show_on_index } = await request.json();
+      if (!name || !name.trim() || !snsUrl || !snsUrl.trim()) {
+        return json({ success: false, message: 'サイト名とURLは必須です' }, 400);
+      }
+      const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM sns_links').first();
+      const nextOrder = (maxRow?.max_order || 0) + 1;
+      const showIndexVal = Number(show_on_index) === 0 ? 0 : 1;
+      await env.DB.prepare('INSERT INTO sns_links (name, url, sort_order, show_on_index) VALUES (?, ?, ?, ?)')
+        .bind(name.trim(), snsUrl.trim(), nextOrder, showIndexVal)
+        .run();
+      return json({ success: true });
+    }
+    if (path === '/admin/sns-links/reorder' && method === 'POST') {
+      const { ids } = await request.json();
+      if (!Array.isArray(ids)) {
+        return json({ success: false, message: '並び順データが不正です' }, 400);
+      }
+      for (let i = 0; i < ids.length; i++) {
+        await env.DB.prepare('UPDATE sns_links SET sort_order = ? WHERE id = ?')
+          .bind(i + 1, ids[i])
+          .run();
+      }
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/sns-links/') && method === 'PUT') {
+      const id = path.split('/').pop();
+      const { name, url: snsUrl, show_on_index } = await request.json();
+      if (!name || !name.trim() || !snsUrl || !snsUrl.trim()) {
+        return json({ success: false, message: 'サイト名とURLは必須です' }, 400);
+      }
+      const showIndexVal = Number(show_on_index) === 0 ? 0 : 1;
+      await env.DB.prepare('UPDATE sns_links SET name = ?, url = ?, show_on_index = ? WHERE id = ?')
+        .bind(name.trim(), snsUrl.trim(), showIndexVal, id)
+        .run();
+      return json({ success: true });
+    }
+    if (path.startsWith('/admin/sns-links/') && method === 'DELETE') {
+      const id = path.split('/').pop();
+      await env.DB.prepare('DELETE FROM sns_links WHERE id = ?').bind(id).run();
+      return json({ success: true });
+    }
+
+    // 10. 本日の閲覧数（時間帯ごと・JST）取得
+    if (path === '/admin/hourly-views' && method === 'GET') {
+      const nowJst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+      const todayStr = nowJst.toISOString().slice(0, 10);
+      const res = await env.DB.prepare(
+        'SELECT hour, count FROM page_views WHERE view_date = ? ORDER BY hour ASC'
+      )
+        .bind(todayStr)
+        .all();
+
+      const hourly = Array.from({ length: 24 }, (_, h) => {
+        const found = (res.results || []).find((r) => r.hour === h);
+        return { hour: h, count: found ? found.count : 0 };
+      });
+      const total = hourly.reduce((sum, item) => sum + item.count, 0);
+
+      return json({ date: todayStr, total, hourly });
+    }
+
+    // 11. Cloudflare Pages デプロイバージョン情報
+    if (path === '/admin/system-info' && method === 'GET') {
+      const fullSha = env.CF_PAGES_COMMIT_SHA || '';
+      const shortSha = fullSha ? fullSha.slice(0, 7) : '未取得';
+      const branch = env.CF_PAGES_BRANCH || 'main';
+      const pagesUrl = env.CF_PAGES_URL || url.origin;
+
+      let commitMessage = env.CF_PAGES_COMMIT_MESSAGE || '';
+      let deployedAtRaw = env.CF_PAGES_DEPLOYED_AT || env.DEPLOYED_AT || '';
+
+      if (fullSha && (!commitMessage || !deployedAtRaw)) {
+        try {
+          const repoHint = env.GITHUB_REPO || '';
+          if (repoHint) {
+            const ghRes = await fetch(`https://api.github.com/repos/${repoHint}/commits/${fullSha}`, {
+              headers: { 'User-Agent': 'IT-Club-Portal' },
+            });
+            if (ghRes.ok) {
+              const ghData = await ghRes.json();
+              if (!commitMessage) commitMessage = ghData.commit?.message || '';
+              if (!deployedAtRaw) deployedAtRaw = ghData.commit?.committer?.date || '';
+            }
+          }
+        } catch (_) {
+          // 取得不可時は無視
+        }
+      }
+
+      let deployedAtJst = '';
+      if (deployedAtRaw) {
+        const parsedDate = new Date(deployedAtRaw);
+        if (!Number.isNaN(parsedDate.getTime())) {
+          deployedAtJst = parsedDate.toLocaleString('ja-JP', {
+            timeZone: 'Asia/Tokyo',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          });
+        } else {
+          deployedAtJst = deployedAtRaw;
+        }
+      }
+
+      return json({
+        cfPagesBranch: branch,
+        cfPagesCommitSha: shortSha,
+        cfPagesCommitShaFull: fullSha,
+        cfPagesCommitMessage: commitMessage,
+        cfPagesDeployedAt: deployedAtJst,
+        cfPagesUrl: pagesUrl,
+      });
+    }
+
+    return json({ error: 'Not Found' }, 404);
+  } catch (err) {
+    return json({ error: err.message }, 500);
+  }
+}
